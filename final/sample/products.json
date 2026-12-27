@@ -1,0 +1,20 @@
+[
+  {
+    "asin": "SAMPLE-A",
+    "seller": "Sample Shop",
+    "was_price": 79.99,
+    "sale_start": "2027-01-12"
+  },
+  {
+    "asin": "SAMPLE-B",
+    "seller": "Sample Shop",
+    "was_price": 79.99,
+    "sale_start": "2027-01-12"
+  },
+  {
+    "asin": "SAMPLE-C",
+    "seller": "Sample Shop",
+    "was_price": 39.99,
+    "sale_start": "2027-01-12"
+  }
+]
