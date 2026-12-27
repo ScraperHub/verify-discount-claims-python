@@ -1,4 +1,4 @@
-"""Step 2: also save a screenshot of the product page and fingerprint it."""
+"""Step 2: ask for a screenshot in the same request and save it at once."""
 
 import hashlib
 import json
@@ -16,16 +16,31 @@ SHOTS = HERE / "screenshots"
 
 
 def crawl(url, **options):
-    params = {"token": os.environ["CRAWLBASE_TOKEN"], "url": url, "country": "US", **options}
+    params = {"token": os.environ["CRAWLBASE_TOKEN"], "url": url, "format": "json", **options}
     try:
-        response = requests.get(API, params=params, timeout=90)
+        response = requests.get(API, params=params, timeout=180)  # rendering can be slow
     except requests.RequestException as error:
         # The full message holds the request URL, and the URL holds your token.
         raise RuntimeError(f"request failed: {type(error).__name__}") from None
-    status = response.headers.get("cb_status") or response.headers.get("pc_status")
-    if response.status_code != 200 or status not in (None, "200"):
-        raise RuntimeError(f"Crawling API returned HTTP {response.status_code}, cb_status {status}")
-    return response
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(f"Crawling API returned HTTP {response.status_code} without JSON") from None
+    status = data.get("cb_status") or data.get("pc_status")
+    original = data.get("original_status")
+    if str(status) != "200" or str(original) != "200":
+        raise RuntimeError(f"crawl failed: cb_status {status}, original_status {original}")
+    return data
+
+
+def fetch_product(asin, **options):
+    return crawl(
+        f"https://www.amazon.com/dp/{asin}",
+        scraper="amazon-product-details",
+        javascript="true",  # render the page, or the price can come back empty
+        country="US",
+        **options,
+    )
 
 
 def to_cents(text):
@@ -35,45 +50,19 @@ def to_cents(text):
     return int(match[1].replace(",", "")) * 100 + int(match[2] or 0)
 
 
-def fetch_offers(asin, seller):
-    response = crawl(f"https://www.amazon.com/gp/offer-listing/{asin}", scraper="amazon-offer-listing")
-    try:
-        data = response.json()
-    except ValueError:
-        raise RuntimeError("the offer response was not JSON") from None
-    data = data.get("body", data)
-    offers = data.get("offers") if isinstance(data, dict) else None
-    if not offers:
-        raise RuntimeError("no offers in the response")
-
-    # A cheap used offer must never look like a price cut.
-    new = [
-        {"seller": offer.get("seller") or "", "price": to_cents(offer.get("price"))}
-        for offer in offers
-        if (offer.get("condition") or "").lower().startswith("new")
-    ]
-    own = [o["price"] for o in new if o["seller"].lower() == seller.lower() and o["price"] is not None]
-    rivals = [o for o in new if o["seller"].lower() != seller.lower()]
-    return min(own, default=None), rivals
-
-
-def capture(asin, stamp, result):
-    response = crawl(f"https://www.amazon.com/dp/{asin}", screenshot="true", javascript="true")
-    link = response.headers.get("screenshot_url")
+def save_screenshot(link, name):
+    """Download the temporary image and return its SHA-256."""
     if not link:
         raise RuntimeError("no screenshot_url in the response")
     try:
-        image = requests.get(link, timeout=90)  # the link expires, so download it now
+        image = requests.get(link, timeout=90)
     except requests.RequestException as error:
         raise RuntimeError(f"screenshot download failed: {type(error).__name__}") from None
     if image.status_code != 200 or not image.content.startswith(b"\xff\xd8\xff"):
         raise RuntimeError(f"screenshot link did not return a JPEG (HTTP {image.status_code})")
-
     SHOTS.mkdir(exist_ok=True)
-    name = f"{asin}-{stamp}.jpg"
     (SHOTS / name).write_bytes(image.content)
-    result["screenshot"] = name
-    result["sha256"] = hashlib.sha256(image.content).hexdigest()
+    return hashlib.sha256(image.content).hexdigest()
 
 
 def money(cents):
@@ -85,25 +74,26 @@ def collect():
         sys.exit("Set CRAWLBASE_TOKEN first.")
     failed = False
     for product in json.loads((HERE / "products.json").read_text(encoding="utf-8")):
-        asin, seller = product["asin"], product["seller"]
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        price, rivals, shot, errors = None, [], {}, []
-
-        # Each call fails on its own, so a lost screenshot doesn't cost you the price.
+        asin = product["asin"]
         try:
-            price, rivals = fetch_offers(asin, seller)
+            data = fetch_product(asin, screenshot="true")
         except RuntimeError as error:
-            errors.append(str(error))
-        try:
-            capture(asin, stamp, shot)
-        except RuntimeError as error:
-            errors.append(str(error))
+            print(f"{asin}: {error}")
+            failed = True
+            continue
+        body = data.get("body") or {}
+        price = to_cents(body.get("price"))
+        print(f"{asin}: {money(price)} sold by {body.get('merchantInfo') or 'unknown'}")
 
-        print(f"{asin}: {money(price)} from {seller}, {len(rivals)} rival offers, "
-              f"screenshot {shot.get('screenshot', 'missing')}")
-        for error in errors:
+        # A lost screenshot doesn't cost you the price.
+        name = f"{asin}-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}.jpg"
+        try:
+            digest = save_screenshot(data.get("screenshot_url"), name)
+            print(f"  saved {name}, sha256 {digest[:12]}...")
+        except RuntimeError as error:
             print(f"  {error}")
-        failed = failed or price is None or bool(errors)
+            failed = True
+        failed = failed or price is None
     return 1 if failed else 0
 
 

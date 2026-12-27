@@ -17,22 +17,15 @@ import requests
 CODE = Path(__file__).resolve().parent.parent
 TOKEN = "test-token-do-not-log"
 JPEG = b"\xff\xd8\xff\xe0 pretend image bytes"
-LINK = "https://example.com/shot.jpg"
+LINK = f"https://example.com/shot.jpg?token={TOKEN}"
 STEPS = {
-    1: "steps/01-offers",
+    1: "steps/01-price",
     2: "steps/02-screenshot",
     3: "steps/03-record",
     4: "steps/04-verdict",
     5: "final",
 }
 PRODUCT = {"asin": "B000TEST00", "seller": "Amazon.com", "was_price": 79.99, "sale_start": "2027-01-12"}
-OFFERS = {
-    "offers": [
-        {"price": "$49.99", "condition": "New", "seller": "Amazon.com"},
-        {"price": "$52.00", "condition": "New", "seller": "Other Shop"},
-        {"price": "$19.99", "condition": "Used - Good", "seller": "Amazon.com"},
-    ]
-}
 
 
 def load(number):
@@ -44,9 +37,8 @@ def load(number):
 
 
 class Reply:
-    def __init__(self, status=200, headers=None, body=None, content=b""):
+    def __init__(self, status=200, body=None, content=b""):
         self.status_code = status
-        self.headers = headers or {}
         self.body = body
         self.content = content
 
@@ -56,19 +48,24 @@ class Reply:
         return self.body
 
 
-def fake_get(offers=None, page=None, image=None):
-    """Stand in for requests.get. Pass a Reply or an exception to override any call."""
-    offers = offers or Reply(headers={"cb_status": "200"}, body=OFFERS)
-    page = page or Reply(headers={"cb_status": "200", "screenshot_url": LINK, "rid": "RID123"})
+def page(price="$49.99", sold_by="Amazon.com", link=LINK, status=200, original=200):
+    body = {
+        "original_status": original,
+        "pc_status": status,
+        "cb_status": status,
+        "screenshot_url": link,
+        "body": {"name": "Test speaker", "price": price, "merchantInfo": sold_by},
+    }
+    return Reply(body=body)
+
+
+def fake_get(api=None, image=None):
+    """Stand in for requests.get. Pass a Reply or an exception to override either call."""
+    api = api or page()
     image = image or Reply(content=JPEG)
 
     def get(url, params=None, timeout=None):
-        if params is None:
-            result = image
-        elif "scraper" in params:
-            result = offers
-        else:
-            result = page
+        result = image if params is None else api
         if isinstance(result, Exception):
             raise result
         return result
@@ -107,42 +104,38 @@ class Case(unittest.TestCase):
         return [json.loads(line) for line in (self.folder / "evidence.jsonl").read_text().splitlines()]
 
 
-class Offers(Case):
-    def test_keeps_new_offers_from_the_named_seller(self):
+class Request(Case):
+    def test_sends_one_rendered_request_per_product(self):
         for number in STEPS:
             with self.subTest(STEPS[number]):
                 module = self.module(number)
-                with mock.patch.object(module.requests, "get", fake_get()):
-                    price, rivals = module.fetch_offers("B000TEST00", "amazon.com")
-                self.assertEqual(price, 4999)  # not the cheaper used offer
-                self.assertEqual(rivals, [{"seller": "Other Shop", "price": 5200}])
-
-    def test_accepts_a_wrapped_body(self):
-        module = self.module(5)
-        reply = Reply(body={"original_status": 200, "body": OFFERS})
-        with mock.patch.object(module.requests, "get", fake_get(offers=reply)):
-            self.assertEqual(module.fetch_offers("B000TEST00", "Amazon.com")[0], 4999)
+                get = mock.Mock(side_effect=fake_get())
+                self.run_command(module, ["collect"], get)
+                calls = [c.kwargs["params"] for c in get.call_args_list if "params" in c.kwargs]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["scraper"], "amazon-product-details")
+                self.assertEqual(calls[0]["javascript"], "true")
+                self.assertEqual(calls[0].get("screenshot"), None if number == 1 else "true")
 
     def test_prices(self):
-        module = self.module(5)
+        module = load(5)
         self.assertEqual(module.to_cents("$1,299.99"), 129999)
         self.assertEqual(module.to_cents("$80"), 8000)
         for bad in (None, "", "EUR 49,99", "$49.99 - $59.99", "Currently unavailable"):
             self.assertIsNone(module.to_cents(bad), bad)
 
-    def test_api_failures_are_reported_without_the_token(self):
+    def test_failures_are_reported_without_the_token(self):
         failures = {
-            "HTTP 500": Reply(status=500),
-            "cb_status 520": Reply(headers={"cb_status": "520"}),
+            "cb_status 720, original_status 503": page(status=720, original=503),
+            "cb_status 200, original_status 302": page(original=302),  # a verification redirect
+            "HTTP 200 without JSON": Reply(),
             "ConnectionError": requests.ConnectionError(f"https://api.crawlbase.com/?token={TOKEN}"),
-            "not JSON": Reply(),
-            "no offers": Reply(body={"offers": []}),
+            "no price": page(price=None),
         }
         for number in STEPS:
             for expected, reply in failures.items():
                 with self.subTest(STEPS[number], failure=expected):
-                    module = self.module(number)
-                    code, out = self.run_command(module, ["collect"], fake_get(offers=reply))
+                    code, out = self.run_command(self.module(number), ["collect"], fake_get(api=reply))
                     self.assertEqual(code, 1)
                     self.assertIn(expected, out)
                     self.assertNotIn(TOKEN, out)
@@ -155,28 +148,25 @@ class Offers(Case):
 
 
 class Screenshot(Case):
-    def test_saves_and_hashes_the_jpeg(self):
+    def test_saves_the_jpeg(self):
         for number in (2, 3, 4, 5):
             with self.subTest(STEPS[number]):
-                module = self.module(number)
-                code, out = self.run_command(module, ["collect"])
+                code, out = self.run_command(self.module(number), ["collect"])
                 self.assertEqual(code, 0, out)
                 saved = sorted((self.folder / "screenshots").glob("*.jpg"))
                 self.assertEqual(saved[0].read_bytes(), JPEG)
 
     def test_screenshot_failures_keep_the_price(self):
         failures = {
-            "no screenshot_url": {"page": Reply(headers={"cb_status": "200"})},
+            "no screenshot_url": {"api": page(link=None)},
             "HTTP 404": {"image": Reply(status=404)},  # an expired link
             "did not return a JPEG": {"image": Reply(content=b"<html>expired</html>")},
-            "download failed: Timeout": {"image": requests.Timeout(f"token={TOKEN}")},
-            "cb_status 525": {"page": Reply(headers={"cb_status": "525"})},
+            "download failed: Timeout": {"image": requests.Timeout(LINK)},
         }
         for number in (2, 3, 4, 5):
             for expected, replies in failures.items():
                 with self.subTest(STEPS[number], failure=expected):
-                    module = self.module(number)
-                    code, out = self.run_command(module, ["collect"], fake_get(**replies))
+                    code, out = self.run_command(self.module(number), ["collect"], fake_get(**replies))
                     self.assertEqual(code, 1)
                     self.assertIn("$49.99", out)
                     self.assertIn(expected, out)
@@ -192,27 +182,30 @@ class Record(Case):
                 module = self.module(number)
                 self.run_command(module, ["collect"])
                 first = (self.folder / "evidence.jsonl").read_text()
-                self.run_command(module, ["collect"], fake_get(offers=Reply(status=500)))
+                self.run_command(module, ["collect"], fake_get(api=page(status=525)))
                 self.assertTrue((self.folder / "evidence.jsonl").read_text().startswith(first))
                 good, failed = self.records()
                 self.assertEqual(good["price"], 4999)
+                self.assertEqual(good["sold_by"], "Amazon.com")
                 self.assertEqual(good["was_price"], 7999)
-                self.assertEqual(good["rid"], "RID123")
                 self.assertEqual(good["sha256"], hashlib.sha256(JPEG).hexdigest())
                 self.assertEqual(good["errors"], [])
                 self.assertIsNone(failed["price"])
                 self.assertTrue(failed["errors"])
                 self.assertNotIn(TOKEN, (self.folder / "evidence.jsonl").read_text())
 
-    def test_seller_missing_from_the_offers(self):
-        module = self.module(5, products=[{**PRODUCT, "seller": "Nobody"}])
-        code, out = self.run_command(module, ["collect"])
+    def test_another_seller_is_recorded_and_flagged(self):
+        code, out = self.run_command(self.module(5), ["collect"], fake_get(api=page(sold_by="Other Shop")))
         self.assertEqual(code, 1)
-        self.assertIn("no new offer with a price from Nobody", out)
+        self.assertIn("sold by Other Shop, not Amazon.com", out)
+        self.assertEqual(self.records()[0]["price"], 4999)
 
     def test_one_bad_product_does_not_stop_the_rest(self):
-        module = self.module(5, products=[{**PRODUCT, "seller": "Nobody"}, PRODUCT])
-        self.run_command(module, ["collect"])
+        module = self.module(5, products=[PRODUCT, PRODUCT])
+        replies = iter([page(status=720), page()])
+        def get(url, params=None, timeout=None):
+            return Reply(content=JPEG) if params is None else next(replies)
+        self.run_command(module, ["collect"], get)
         self.assertEqual([r["price"] for r in self.records()], [None, 4999])
 
 
@@ -222,7 +215,7 @@ class Verdict(Case):
     def record(self, days_before, price, **changes):
         day = self.start - timedelta(days=days_before)
         return {"checked_at": f"{day}T09:00:00+00:00", "asin": "B000TEST00",
-                "seller": "Amazon.com", "price": price, **changes}
+                "sold_by": "Amazon.com", "price": price, **changes}
 
     def verdict(self, records):
         results = {load(number).verdict(PRODUCT, records) for number in (4, 5)}
@@ -246,12 +239,13 @@ class Verdict(Case):
         records = [self.record(n, 4999) for n in range(1, 15)] + [self.record(1, 8999), self.record(1, 8999)]
         self.assertEqual(self.verdict(records), "was price observed (1 of 14 days; lowest $49.99)")
 
-    def test_ignores_other_sellers_products_and_missing_prices(self):
+    def test_ignores_other_sellers_products_and_missing_values(self):
         records = [self.record(n, 4999) for n in range(1, 14)]
         records += [
             self.record(14, None),
-            self.record(15, 7999, seller="Other Shop"),
+            self.record(15, 7999, sold_by="Other Shop"),
             self.record(16, 7999, asin="B000OTHER0"),
+            self.record(17, 7999, sold_by=None),
         ]
         self.assertEqual(self.verdict(records), "not enough history (13 of 14 days needed)")
 

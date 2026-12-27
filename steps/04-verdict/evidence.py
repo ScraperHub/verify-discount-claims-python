@@ -19,16 +19,31 @@ MIN_DAYS = 14  # our choice, not a legal standard
 
 
 def crawl(url, **options):
-    params = {"token": os.environ["CRAWLBASE_TOKEN"], "url": url, "country": "US", **options}
+    params = {"token": os.environ["CRAWLBASE_TOKEN"], "url": url, "format": "json", **options}
     try:
-        response = requests.get(API, params=params, timeout=90)
+        response = requests.get(API, params=params, timeout=180)  # rendering can be slow
     except requests.RequestException as error:
         # The full message holds the request URL, and the URL holds your token.
         raise RuntimeError(f"request failed: {type(error).__name__}") from None
-    status = response.headers.get("cb_status") or response.headers.get("pc_status")
-    if response.status_code != 200 or status not in (None, "200"):
-        raise RuntimeError(f"Crawling API returned HTTP {response.status_code}, cb_status {status}")
-    return response
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(f"Crawling API returned HTTP {response.status_code} without JSON") from None
+    status = data.get("cb_status") or data.get("pc_status")
+    original = data.get("original_status")
+    if str(status) != "200" or str(original) != "200":
+        raise RuntimeError(f"crawl failed: cb_status {status}, original_status {original}")
+    return data
+
+
+def fetch_product(asin, **options):
+    return crawl(
+        f"https://www.amazon.com/dp/{asin}",
+        scraper="amazon-product-details",
+        javascript="true",  # render the page, or the price can come back empty
+        country="US",
+        **options,
+    )
 
 
 def to_cents(text):
@@ -38,51 +53,23 @@ def to_cents(text):
     return int(match[1].replace(",", "")) * 100 + int(match[2] or 0)
 
 
-def fetch_offers(asin, seller):
-    response = crawl(f"https://www.amazon.com/gp/offer-listing/{asin}", scraper="amazon-offer-listing")
-    try:
-        data = response.json()
-    except ValueError:
-        raise RuntimeError("the offer response was not JSON") from None
-    data = data.get("body", data)
-    offers = data.get("offers") if isinstance(data, dict) else None
-    if not offers:
-        raise RuntimeError("no offers in the response")
-
-    # A cheap used offer must never look like a price cut.
-    new = [
-        {"seller": offer.get("seller") or "", "price": to_cents(offer.get("price"))}
-        for offer in offers
-        if (offer.get("condition") or "").lower().startswith("new")
-    ]
-    own = [o["price"] for o in new if o["seller"].lower() == seller.lower() and o["price"] is not None]
-    rivals = [o for o in new if o["seller"].lower() != seller.lower()]
-    return min(own, default=None), rivals
-
-
-def capture(asin, stamp, record):
-    response = crawl(
-        f"https://www.amazon.com/dp/{asin}",
-        screenshot="true",
-        javascript="true",
-        store="true",  # keeps a copy of the latest page in Cloud Storage
-    )
-    record["rid"] = response.headers.get("rid")
-    link = response.headers.get("screenshot_url")
+def save_screenshot(link, name):
+    """Download the temporary image and return its SHA-256."""
     if not link:
         raise RuntimeError("no screenshot_url in the response")
     try:
-        image = requests.get(link, timeout=90)  # the link expires, so download it now
+        image = requests.get(link, timeout=90)
     except requests.RequestException as error:
         raise RuntimeError(f"screenshot download failed: {type(error).__name__}") from None
     if image.status_code != 200 or not image.content.startswith(b"\xff\xd8\xff"):
         raise RuntimeError(f"screenshot link did not return a JPEG (HTTP {image.status_code})")
-
     SHOTS.mkdir(exist_ok=True)
-    name = f"{asin}-{stamp}.jpg"
     (SHOTS / name).write_bytes(image.content)
-    record["screenshot"] = name
-    record["sha256"] = hashlib.sha256(image.content).hexdigest()
+    return hashlib.sha256(image.content).hexdigest()
+
+
+def same_seller(seen, expected):
+    return (seen or "").casefold() == expected.casefold()
 
 
 def check_product(product):
@@ -91,25 +78,35 @@ def check_product(product):
     record = {
         "checked_at": now.isoformat(timespec="seconds"),
         "asin": asin,
-        "seller": seller,
+        "title": None,
+        "price": None,
+        "sold_by": None,
         "was_price": round(product["was_price"] * 100),
         "sale_start": product["sale_start"],
-        "price": None,
-        "rivals": [],
         "screenshot": None,
         "sha256": None,
-        "rid": None,
         "errors": [],
     }
-    # Each call fails on its own, so a lost screenshot doesn't cost you the price.
     try:
-        record["price"], record["rivals"] = fetch_offers(asin, seller)
-        if record["price"] is None:
-            record["errors"].append(f"no new offer with a price from {seller}")
+        data = fetch_product(asin, screenshot="true")
     except RuntimeError as error:
         record["errors"].append(str(error))
+        return record
+
+    body = data.get("body") or {}
+    record["title"] = body.get("name")
+    record["price"] = to_cents(body.get("price"))
+    record["sold_by"] = body.get("merchantInfo")
+    if record["price"] is None:
+        record["errors"].append("no price in the response")
+    elif not same_seller(record["sold_by"], seller):
+        record["errors"].append(f"sold by {record['sold_by']}, not {seller}: the verdict skips this one")
+
+    # A lost screenshot doesn't cost you the price.
+    name = f"{asin}-{now:%Y%m%dT%H%M%SZ}.jpg"
     try:
-        capture(asin, now.strftime("%Y%m%dT%H%M%SZ"), record)
+        record["sha256"] = save_screenshot(data.get("screenshot_url"), name)
+        record["screenshot"] = name
     except RuntimeError as error:
         record["errors"].append(str(error))
     return record
@@ -128,8 +125,8 @@ def collect():
         with open(LOG, "a", encoding="utf-8") as log:  # append only
             log.write(json.dumps(record) + "\n")
 
-        print(f"{record['asin']}: {money(record['price'])} from {record['seller']}, "
-              f"{len(record['rivals'])} rival offers, screenshot {record['screenshot'] or 'missing'}")
+        print(f"{record['asin']}: {money(record['price'])} sold by {record['sold_by'] or 'unknown'}, "
+              f"screenshot {record['screenshot'] or 'missing'}")
         for error in record["errors"]:
             print(f"  {error}")
         failed = failed or bool(record["errors"])
@@ -145,7 +142,7 @@ def verdict(product, records):
     for record in records:
         day = datetime.fromisoformat(record["checked_at"]).date()
         if (record["asin"] == product["asin"]
-                and record["seller"].lower() == product["seller"].lower()
+                and same_seller(record["sold_by"], product["seller"])
                 and record["price"] is not None
                 and start - timedelta(days=WINDOW_DAYS) <= day < start):
             days.setdefault(day, []).append(record["price"])
